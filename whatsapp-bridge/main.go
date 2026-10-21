@@ -1085,6 +1085,16 @@ func sendWhatsAppMessage(client *whatsmeow.Client, store *MessageStore, recipien
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 
+	// WhatsApp does not echo our own sends back, so save the message here. A failure to save
+	// must not turn a delivered message into an error for the caller.
+	var ownUser string
+	if client.Store.ID != nil {
+		ownUser = client.Store.ID.User
+	}
+	if err := recordSentMessage(store, ownUser, recipientJID, msg, resp.ID, resp.Timestamp); err != nil {
+		fmt.Printf("Could not save the sent message %s: %v\n", resp.ID, err)
+	}
+
 	// Include the message ID so callers can later revoke/delete it.
 	return true, fmt.Sprintf("Message sent to %s (ID: %s)", recipient, resp.ID)
 }
