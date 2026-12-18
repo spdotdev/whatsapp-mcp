@@ -109,7 +109,7 @@ func newMessageStoreAt(path string) (*MessageStore, error) {
 			end_time TIMESTAMP,
 			duration_seconds INTEGER
 		);
-	`)
+	` + reactionsSchema)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
@@ -362,6 +362,7 @@ type MessageJSON struct {
 	ChatJID   string  `json:"chat_jid"`
 	ID        string  `json:"id"`
 	MediaType *string `json:"media_type"`
+	Reactions []ReactionJSON `json:"reactions,omitempty"`
 }
 
 // MessageContextJSON mirrors the Python MessageContext dataclass shape.
@@ -666,7 +667,14 @@ func (store *MessageStore) ListMessages(p ListMessagesParams) ([]MessageJSON, er
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMessages(rows)
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := store.attachReactions(msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
 }
 
 // GetMessageContext mirrors whatsapp.py's get_message_context exactly.
@@ -738,6 +746,13 @@ func (store *MessageStore) GetMessageContext(messageID string, before, after int
 	if afterMsgs == nil {
 		afterMsgs = []MessageJSON{}
 	}
+	one := []MessageJSON{target}
+	for _, group := range [][]MessageJSON{one, beforeMsgs, afterMsgs} {
+		if err := store.attachReactions(group); err != nil {
+			return nil, err
+		}
+	}
+	target = one[0]
 	return &MessageContextJSON{Message: target, Before: beforeMsgs, After: afterMsgs}, nil
 }
 
@@ -758,6 +773,9 @@ func (store *MessageStore) GetLastInteraction(jid string) (*MessageJSON, error) 
 	}
 	if len(msgs) == 0 {
 		return nil, nil
+	}
+	if err := store.attachReactions(msgs[:1]); err != nil {
+		return nil, err
 	}
 	return &msgs[0], nil
 }
@@ -1158,6 +1176,16 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
+
+	// A reaction is kept with the message it reacts to, not as a message of its own.
+	if isReaction, err := recordReaction(messageStore, msg.Info.Chat, sender, msg.Info.IsFromMe, msg.Info.Timestamp, msg.Message); isReaction {
+		if err != nil {
+			logger.Warnf("Failed to store reaction: %v", err)
+		} else {
+			fmt.Printf("[%s] reaction by %s in %s\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"), sender, chatJID)
+		}
+		return
+	}
 
 	// Get appropriate chat name (pass nil for conversation since we don't have one for regular messages)
 	name := GetChatName(client, messageStore, msg.Info.Chat, chatJID, nil, sender, logger)
@@ -2238,6 +2266,10 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				historyMsgID := ""
 				if msg.Message.Key != nil && msg.Message.Key.ID != nil {
 					historyMsgID = *msg.Message.Key.ID
+				}
+
+				if err := recordHistoryReactions(messageStore, chatJID, jid.User, client.Store.ID.User, msg.Message); err != nil {
+					logger.Warnf("Failed to store history reactions: %v", err)
 				}
 
 				// Extract media info

@@ -30,6 +30,7 @@ class Message:
     id: str
     chat_name: Optional[str] = None
     media_type: Optional[str] = None
+    reactions: Optional[List[dict]] = None
 
 @dataclass
 class Chat:
@@ -88,6 +89,7 @@ def _message_from_json(data: dict) -> Message:
         chat_jid=data["chat_jid"],
         id=data["id"],
         media_type=data.get("media_type"),
+        reactions=data.get("reactions"),
     )
 
 
@@ -129,6 +131,9 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     try:
         sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
         output += f"From: {sender_name}: {content_prefix}{message.content}\n"
+        for reaction in message.reactions or []:
+            who = "Me" if reaction.get("is_from_me") else get_sender_name(reaction.get("sender", ""))
+            output += f"    Reaction: {reaction.get('emoji', '')} by {who} at {reaction.get('timestamp', '')}\n"
     except Exception as e:
         print(f"Error formatting message: {e}")
     return output
