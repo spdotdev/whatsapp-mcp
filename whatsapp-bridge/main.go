@@ -1218,6 +1218,14 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
 
+	// Protocol messages (edits, deletions, messages between the user's own devices) carry
+	// no chat text; their kind and the id of the message they are about are logged, so it
+	// can be seen what the phone sends after it uploads an old file again.
+	if pm := msg.Message.GetProtocolMessage(); pm != nil {
+		fmt.Printf("[%s] protocol message %s about %s (from me: %v)\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"),
+			pm.GetType(), pm.GetKey().GetID(), msg.Info.IsFromMe)
+	}
+
 	// A reaction is kept with the message it reacts to, not as a message of its own.
 	if isReaction, err := recordReaction(messageStore, msg.Info.Chat, sender, msg.Info.IsFromMe, msg.Info.Timestamp, msg.Message); isReaction {
 		if err != nil {
@@ -1844,7 +1852,11 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 func main() {
 	// Set up logger
-	logger := waLog.Stdout("Client", "INFO", true)
+	logLevel := os.Getenv("WA_LOG_LEVEL") // DEBUG shows every stanza WhatsApp sends, for diagnosis only
+	if logLevel == "" {
+		logLevel = "INFO"
+	}
+	logger := waLog.Stdout("Client", logLevel, true)
 	logger.Infof("Starting WhatsApp client...")
 
 	// Create database connection for storing session data
