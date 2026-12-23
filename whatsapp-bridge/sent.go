@@ -27,6 +27,16 @@ func recordSentMessage(store *MessageStore, ownUser string, chat types.JID, msg 
 
 	content := extractTextContent(msg)
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg, id)
-	return store.StoreMessage(id, chatJID, ownUser, content, ts, true,
-		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength)
+	if err := store.StoreMessage(id, chatJID, ownUser, content, ts, true,
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err != nil {
+		return err
+	}
+	if mediaType != "" {
+		directPath, mimeType := extractMediaExtras(msg)
+		if err := store.SetMediaExtras(id, chatJID, "", directPath, mimeType); err != nil {
+			return err
+		}
+		archiver.enqueue(id, chatJID)
+	}
+	return nil
 }
