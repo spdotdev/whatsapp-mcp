@@ -19,6 +19,7 @@ import (
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/proto/waMmsRetry"
 	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"go.mau.fi/whatsmeow/util/cbcutil"
 	"go.mau.fi/whatsmeow/util/hkdfutil"
 	"google.golang.org/protobuf/proto"
@@ -455,5 +456,65 @@ func TestFailedReuploadDownloadKeepsTheNewLinkAndSaysWhatCameBack(t *testing.T) 
 		if !strings.Contains(row.Err, want) {
 			t.Fatalf("detail %q lacks %q", row.Err, want)
 		}
+	}
+}
+
+// The phone uploads the file again under another key than the message's. The archive
+// then asks the phone for its own copy of the message and opens the file with that key.
+func TestReuploadUnderAnotherKeyIsOpenedWithThePhonesOwnCopy(t *testing.T) {
+	a, store, wa := newTestArchiver(t)
+	addMedia(t, store, "K1", "111@lid", "image", "image_K1.jpg", false)
+	newKey := []byte("ffffffffffffffffeeeeeeeeeeeeeeee")
+	sum := sha256.Sum256(testPlain)
+	wa.downloadErr = whatsmeow.ErrMediaDownloadFailedWith403
+	wa.rawData = encryptForTest(t, testPlain, newKey, whatsmeow.MediaImage)
+	wa.ask = func(row *mediaRow, tg retryTarget) (*waMmsRetry.MediaRetryNotification, error) {
+		return success("/o1/new?x=1")
+	}
+	copies := 0
+	a.requestCopy = func(ctx context.Context, row *mediaRow, tg retryTarget) (*events.Message, error) {
+		copies++
+		return &events.Message{Message: &waProto.Message{ImageMessage: &waProto.ImageMessage{
+			MediaKey: newKey, FileSHA256: sum[:], FileLength: proto.Uint64(uint64(len(testPlain))), DirectPath: proto.String("/o1/new?x=1"),
+		}}}, nil
+	}
+	path, err := a.fetch(context.Background(), "K1", "111@lid", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(testPlain) {
+		t.Fatalf("stored file = %q", got)
+	}
+	row := stateOf(t, store, "K1", "111@lid")
+	if string(row.MediaKey) != string(newKey) || row.State != archStored || copies != 1 {
+		t.Fatalf("key kept = %v, state %q, copies %d", string(row.MediaKey) == string(newKey), row.State, copies)
+	}
+}
+
+// The phone's copy says nothing new: recorded, and the phone is not asked a second time.
+func TestPhonesCopyWithTheSameKeyIsRecordedAndNotAskedAgain(t *testing.T) {
+	a, store, wa := newTestArchiver(t)
+	addMedia(t, store, "K2", "111@lid", "image", "image_K2.jpg", false)
+	sum := sha256.Sum256(testPlain)
+	wa.downloadErr = whatsmeow.ErrMediaDownloadFailedWith403
+	wa.rawData = encryptForTest(t, testPlain, []byte("another key another key another k"[:32]), whatsmeow.MediaImage)
+	wa.ask = func(row *mediaRow, tg retryTarget) (*waMmsRetry.MediaRetryNotification, error) {
+		return success("/o1/new?x=1")
+	}
+	copies := 0
+	a.requestCopy = func(ctx context.Context, row *mediaRow, tg retryTarget) (*events.Message, error) {
+		copies++
+		return &events.Message{Message: &waProto.Message{ImageMessage: &waProto.ImageMessage{
+			MediaKey: testKey, FileSHA256: sum[:], DirectPath: proto.String("/o1/new?x=1"),
+		}}}, nil
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := a.fetch(context.Background(), "K2", "111@lid", true); err == nil {
+			t.Fatal("a file that opens with no known key must not be stored")
+		}
+	}
+	row := stateOf(t, store, "K2", "111@lid")
+	if copies != 1 || !strings.Contains(row.Err, "phone's own copy") || !strings.Contains(row.ResendAnswer, "key same") {
+		t.Fatalf("copies %d, answer %q, detail %q", copies, row.ResendAnswer, row.Err)
 	}
 }

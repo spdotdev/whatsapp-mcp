@@ -1879,6 +1879,11 @@ func main() {
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
+			// The phone's own copy of an old message, asked for by the media archive:
+			// handed to the waiting fetch, never stored as a new message.
+			if routeResentCopy(v) {
+				break
+			}
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
 

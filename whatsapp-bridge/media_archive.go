@@ -65,7 +65,8 @@ var mediaArchiveColumns = []string{
 	"archive_attempts INTEGER NOT NULL DEFAULT 0",
 	"archive_last_try TIMESTAMP",
 	"retry_secret BLOB", // extra key the phone sent with a re-upload answer (never logged)
-	"retry_answer TEXT", // what the phone's last re-upload answer carried: "extra key: N bytes" or "no extra key"
+	"retry_answer TEXT",
+	"resend_answer TEXT", // how the phone's own copy of the message differs from the stored one // what the phone's last re-upload answer carried: "extra key: N bytes" or "no extra key"
 }
 
 // migrateMediaArchive adds the archive columns to an existing messages table.
@@ -251,6 +252,7 @@ type mediaRow struct {
 	Attempts                      int
 	RetrySecret                   []byte
 	RetryAnswer                   string
+	ResendAnswer                  string
 }
 
 func (store *MessageStore) loadMediaRow(id, chatJID string) (*mediaRow, error) {
@@ -260,10 +262,10 @@ func (store *MessageStore) loadMediaRow(id, chatJID string) (*mediaRow, error) {
 	var fromMe sql.NullBool
 	err := store.db.QueryRow(
 		`SELECT media_type, filename, url, direct_path, mime_type, media_key, file_sha256, file_enc_sha256, file_length,
-			is_from_me, sender, sender_jid, local_path, archive_state, archive_reason, archive_error, archive_attempts, retry_secret, COALESCE(retry_answer, '')
+			is_from_me, sender, sender_jid, local_path, archive_state, archive_reason, archive_error, archive_attempts, retry_secret, COALESCE(retry_answer, ''), COALESCE(resend_answer, '')
 		FROM messages WHERE id = ? AND chat_jid = ?`, id, chatJID,
 	).Scan(&mediaType, &filename, &url, &directPath, &mime, &r.MediaKey, &r.SHA256, &r.EncSHA256, &length,
-		&fromMe, &sender, &senderJID, &localPath, &state, &reason, &errText, &r.Attempts, &r.RetrySecret, &r.RetryAnswer)
+		&fromMe, &sender, &senderJID, &localPath, &state, &reason, &errText, &r.Attempts, &r.RetrySecret, &r.RetryAnswer, &r.ResendAnswer)
 	if err != nil {
 		return nil, err
 	}
@@ -344,6 +346,7 @@ type mediaArchiver struct {
 	requestRetry func(ctx context.Context, row *mediaRow, target retryTarget) (*waMmsRetry.MediaRetryNotification, error)
 	connected    func() bool
 	targets      func(row *mediaRow) []retryTarget
+	requestCopy  func(ctx context.Context, row *mediaRow, target retryTarget) (*events.Message, error)
 }
 
 var archiver *mediaArchiver
@@ -366,6 +369,7 @@ func newMediaArchiver(client *whatsmeow.Client, store *MessageStore, root string
 	}
 	a.plainGet = plainDownload
 	a.requestRetry = a.askPhone
+	a.requestCopy = a.askPhoneForCopy
 	a.connected = func() bool { return client.IsConnected() && client.IsLoggedIn() }
 	a.targets = a.targetsFor
 	return a
@@ -557,6 +561,14 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 	}
 
 	freshPath := ""
+	if dlErr != nil && !isExpiredDownload(dlErr) && askPhone && len(row.MediaKey) > 0 {
+		// The file is on the server but does not open with the stored key.
+		if copyData, note := a.tryPhoneCopy(ctx, row, mt); copyData != nil {
+			data, dlErr = copyData, nil
+		} else if note != "" {
+			dlErr = fmt.Errorf("%v; %s", dlErr, note)
+		}
+	}
 	if dlErr != nil {
 		if !isExpiredDownload(dlErr) {
 			return fail(archPending, reasonDownload, dlErr)
@@ -584,6 +596,14 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 			freshPath, secret, answer, id, chatJID)
 		row.RetrySecret, row.RetryAnswer = secret, answer
 		data, dlErr = a.downloadReuploaded(ctx, freshPath, row, mt)
+		if dlErr != nil {
+			row.DirectPath = freshPath
+			if copyData, note := a.tryPhoneCopy(ctx, row, mt); copyData != nil {
+				data, dlErr = copyData, nil
+			} else if note != "" {
+				dlErr = fmt.Errorf("%v; %s", dlErr, note)
+			}
+		}
 		if dlErr != nil {
 			return fail(archPending, reasonDownload, fmt.Errorf("the phone uploaded the file again but the download failed: %v", dlErr))
 		}
