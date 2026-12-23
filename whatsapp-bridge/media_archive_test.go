@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,6 +80,7 @@ func newTestArchiver(t *testing.T) (*mediaArchiver, *MessageStore, *fakeWA) {
 		wa.raws++
 		return wa.rawData, wa.rawErr
 	}
+	a.plainGet = func(ctx context.Context, p string) ([]byte, error) { return nil, errors.New("no network in tests") }
 	a.requestRetry = func(ctx context.Context, row *mediaRow, target retryTarget) (*waMmsRetry.MediaRetryNotification, error) {
 		wa.asks++
 		wa.asked = append(wa.asked, target)
@@ -416,5 +418,42 @@ func TestFileRouteServesTheStoredCopyAndSaysSo(t *testing.T) {
 	resp, _ := http.Get(srv.URL + "/api/media/file?message_id=nope&chat_jid=1@lid")
 	if resp.StatusCode != 404 {
 		t.Fatalf("unknown message: %d", resp.StatusCode)
+	}
+}
+
+func TestReuploadedFileIsAcceptedInEveryFormThatProvesItself(t *testing.T) {
+	sum := sha256.Sum256(testPlain)
+	enc := encryptForTest(t, testPlain, testKey, whatsmeow.MediaImage)
+	badMAC := append(append([]byte{}, enc[:len(enc)-10]...), make([]byte, 10)...)
+	for name, raw := range map[string][]byte{"normal": enc, "wrong mac": badMAC, "no mac": enc[:len(enc)-10], "not encrypted": testPlain} {
+		if got, err := openMedia(raw, testKey, whatsmeow.MediaImage, sum[:]); err != nil || string(got) != string(testPlain) {
+			t.Fatalf("%s: %v %q", name, err, got)
+		}
+	}
+	if _, err := openMedia([]byte("an error page, not a file"), testKey, whatsmeow.MediaImage, sum[:]); err == nil {
+		t.Fatal("rubbish was accepted")
+	}
+}
+
+func TestFailedReuploadDownloadKeepsTheNewLinkAndSaysWhatCameBack(t *testing.T) {
+	a, store, wa := newTestArchiver(t)
+	addMedia(t, store, "F1", "1@lid", "image", "image_F1.jpg", true)
+	wa.downloadErr = whatsmeow.ErrMediaDownloadFailedWith403
+	wa.rawData = []byte("an error page, not a file")
+	wa.ask = func(*mediaRow, retryTarget) (*waMmsRetry.MediaRetryNotification, error) {
+		return success("/v/new.enc?x=1")
+	}
+	_, err := a.fetch(context.Background(), "F1", "1@lid", true)
+	if err == nil {
+		t.Fatal("stored rubbish")
+	}
+	row := stateOf(t, store, "F1", "1@lid")
+	if row.DirectPath != "/v/new.enc?x=1" {
+		t.Fatalf("new link lost: %q", row.DirectPath)
+	}
+	for _, want := range []string{"got 25 bytes", "link has parameters: true"} {
+		if !strings.Contains(row.Err, want) {
+			t.Fatalf("detail %q lacks %q", row.Err, want)
+		}
 	}
 }

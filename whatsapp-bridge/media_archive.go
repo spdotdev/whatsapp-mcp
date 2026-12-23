@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -284,8 +285,8 @@ func (store *MessageStore) markStored(id, chatJID, localPath, directPath string)
 }
 
 func (store *MessageStore) markNotStored(id, chatJID, state, reason, errText string) error {
-	if len(errText) > 500 {
-		errText = errText[:500]
+	if len(errText) > 1200 {
+		errText = errText[:1200]
 	}
 	_, err := store.db.Exec(
 		`UPDATE messages SET archive_state = ?, archive_reason = ?, archive_error = ?,
@@ -335,6 +336,7 @@ type mediaArchiver struct {
 	// download, rawDownload and requestRetry are fields so tests can replace WhatsApp.
 	download     func(ctx context.Context, directPath string, row *mediaRow, mt whatsmeow.MediaType) ([]byte, error)
 	rawDownload  func(ctx context.Context, directPath string, mt whatsmeow.MediaType) ([]byte, error)
+	plainGet     func(ctx context.Context, directPath string) ([]byte, error)
 	requestRetry func(ctx context.Context, row *mediaRow, target retryTarget) (*waMmsRetry.MediaRetryNotification, error)
 	connected    func() bool
 	targets      func(row *mediaRow) []retryTarget
@@ -358,6 +360,7 @@ func newMediaArchiver(client *whatsmeow.Client, store *MessageStore, root string
 		// No key and no checksums: the library hands back the bytes as they are on the server.
 		return client.DownloadMediaWithPath(ctx, directPath, nil, nil, nil, mt, "", true)
 	}
+	a.plainGet = plainDownload
 	a.requestRetry = a.askPhone
 	a.connected = func() bool { return client.IsConnected() && client.IsLoggedIn() }
 	a.targets = a.targetsFor
@@ -425,8 +428,9 @@ func (a *mediaArchiver) sweep(ctx context.Context, force bool, chatJID string) i
 	args := []interface{}{}
 	if !force {
 		query += ` AND (archive_state IS NULL OR archive_state = ?)
-			AND (archive_attempts < 20 OR archive_last_try IS NULL OR archive_last_try < ?)`
-		args = append(args, archPending, time.Now().UTC().Add(-24*time.Hour))
+			AND (archive_attempts < 20 OR archive_last_try IS NULL OR archive_last_try < ?)
+			AND NOT (archive_reason = ? AND archive_attempts >= 3)`
+		args = append(args, archPending, time.Now().UTC().Add(-24*time.Hour), reasonDownload)
 	}
 	if chatJID != "" {
 		query += ` AND chat_jid = ?`
@@ -560,6 +564,9 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 			return fail(state, reason, fmt.Errorf("WhatsApp's servers no longer have the file (%v); %v", dlErr, retryErr))
 		}
 		freshPath = notif.GetDirectPath()
+		// Keep the new link at once: if the download fails, the next try uses it
+		// instead of making the phone upload the file a second time.
+		_, _ = a.store.db.Exec("UPDATE messages SET direct_path = ? WHERE id = ? AND chat_jid = ?", freshPath, id, chatJID)
 		data, dlErr = a.downloadReuploaded(ctx, freshPath, row, mt)
 		if dlErr != nil {
 			return fail(archPending, reasonDownload, fmt.Errorf("the phone uploaded the file again but the download failed: %v", dlErr))
@@ -591,11 +598,86 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 // The file is decrypted here instead and accepted only when the decrypted file has the
 // checksum the message names, so a wrong or damaged file is never stored.
 func (a *mediaArchiver) downloadReuploaded(ctx context.Context, directPath string, row *mediaRow, mt whatsmeow.MediaType) ([]byte, error) {
-	raw, err := a.rawDownload(ctx, directPath, mt)
+	// Two ways to get the bytes: through the library (which adds its own parameters to
+	// the link) and the link exactly as the phone gave it. The first one that yields the
+	// right file wins; what each returned is kept for the error text.
+	sources := []struct {
+		name string
+		get  func() ([]byte, error)
+	}{
+		{"library", func() ([]byte, error) { return a.rawDownload(ctx, directPath, mt) }},
+		{"plain link", func() ([]byte, error) { return a.plainGet(ctx, directPath) }},
+	}
+	var notes []string
+	for _, src := range sources {
+		if src.get == nil {
+			continue
+		}
+		raw, err := src.get()
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("%s: %v", src.name, err))
+			continue
+		}
+		data, err := openMedia(raw, row.MediaKey, mt, row.SHA256)
+		if err == nil {
+			return data, nil
+		}
+		head := raw
+		if len(head) > 8 {
+			head = head[:8]
+		}
+		notes = append(notes, fmt.Sprintf("%s: %v (got %d bytes, starts %x; the message says the file is %d bytes, so %d encrypted)",
+			src.name, err, len(raw), head, row.FileLength, (row.FileLength/16+1)*16+10))
+	}
+	return nil, fmt.Errorf("%s; link has parameters: %v", strings.Join(notes, "; "), strings.Contains(directPath, "?"))
+}
+
+// plainDownload fetches a direct path exactly as given, without the library's parameters.
+func plainDownload(ctx context.Context, directPath string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://mmg.whatsapp.net"+directPath, nil)
 	if err != nil {
 		return nil, err
 	}
-	return decryptMedia(raw, row.MediaKey, mt, row.SHA256)
+	req.Header.Set("Origin", "https://web.whatsapp.com")
+	req.Header.Set("Referer", "https://web.whatsapp.com/")
+	resp, err := (&http.Client{Timeout: 5 * time.Minute}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+// openMedia turns downloaded bytes into the file. The file's own SHA-256 (from the
+// message) is the proof, so every reading of the bytes is tried and only a result with
+// that checksum is accepted: encrypted with the MAC at the end (the normal form),
+// encrypted without a valid MAC, or not encrypted at all.
+func openMedia(raw, mediaKey []byte, mt whatsmeow.MediaType, fileSHA256 []byte) ([]byte, error) {
+	data, err := decryptMedia(raw, mediaKey, mt, fileSHA256)
+	if err == nil {
+		return data, nil
+	}
+	if len(fileSHA256) != 32 {
+		return nil, err // nothing to prove another reading with
+	}
+	want := *(*[32]byte)(fileSHA256)
+	if sha256.Sum256(raw) == want {
+		return raw, nil
+	}
+	keys := hkdfutil.SHA256(mediaKey, nil, []byte(mt), 112)
+	iv, cipherKey := keys[:16], keys[16:48]
+	for _, cut := range []int{10, 0} {
+		if len(raw) <= cut || (len(raw)-cut)%16 != 0 {
+			continue
+		}
+		if plain, derr := cbcutil.Decrypt(cipherKey, iv, append([]byte(nil), raw[:len(raw)-cut]...)); derr == nil && sha256.Sum256(plain) == want {
+			return plain, nil
+		}
+	}
+	return nil, err
 }
 
 // decryptMedia decrypts a WhatsApp media file as stored on the server (ciphertext plus a
@@ -614,7 +696,7 @@ func decryptMedia(raw, mediaKey []byte, mt whatsmeow.MediaType, fileSHA256 []byt
 	if !hmac.Equal(h.Sum(nil)[:macLen], mac) {
 		return nil, errors.New("the file does not belong to this message's key (MAC mismatch)")
 	}
-	data, err := cbcutil.Decrypt(cipherKey, iv, file)
+	data, err := cbcutil.Decrypt(cipherKey, iv, append([]byte(nil), file...)) // Decrypt works in place
 	if err != nil {
 		return nil, fmt.Errorf("decrypt: %v", err)
 	}
