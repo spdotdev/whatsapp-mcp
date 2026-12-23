@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	waHistorySyncProto "go.mau.fi/whatsmeow/proto/waHistorySync"
 	"math"
 	"math/rand"
 	"net/http"
@@ -129,7 +130,12 @@ func (store *MessageStore) Close() error {
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
 	_, err := store.db.Exec(
-		"INSERT OR REPLACE INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)",
+		// An upsert that never moves the chat's last message time back: older history
+		// asked from the phone on demand must not reorder the chat list.
+		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
+		ON CONFLICT(jid) DO UPDATE SET name = excluded.name,
+			last_message_time = CASE WHEN last_message_time IS NULL OR excluded.last_message_time > last_message_time
+				THEN excluded.last_message_time ELSE last_message_time END`,
 		jid, name, lastMessageTime,
 	)
 	return err
@@ -143,6 +149,15 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return nil
 	}
 
+	if len(mediaKey) > 0 {
+		// The phone's copy of a message can carry another file key than the one stored
+		// (seen after the phone uploads an old file again). The old values are kept.
+		_, _ = store.db.Exec(
+			`INSERT INTO media_key_history (id, chat_jid, media_key, file_sha256, file_enc_sha256, direct_path, replaced_at)
+			SELECT id, chat_jid, media_key, file_sha256, file_enc_sha256, direct_path, ? FROM messages
+			WHERE id = ? AND chat_jid = ? AND length(media_key) > 0 AND media_key <> ?`,
+			time.Now().UTC(), id, chatJID, mediaKey)
+	}
 	_, err := store.db.Exec(
 		// An upsert, not INSERT OR REPLACE: a message that comes in again (history sync)
 		// must keep its archive columns (where its file is stored), and media details
@@ -2099,6 +2114,14 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 // Handle history sync events
 func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, historySync *events.HistorySync, logger waLog.Logger) {
 	fmt.Printf("Received history sync event with %d conversations\n", len(historySync.Data.Conversations))
+	if historySync.Data.GetSyncType() == waHistorySyncProto.HistorySync_ON_DEMAND {
+		n := 0
+		for _, c := range historySync.Data.Conversations {
+			n += len(c.Messages)
+		}
+		onDemandHistoryEvents.Add(1)
+		onDemandHistoryMessages.Add(int64(n))
+	}
 
 	syncedCount := 0
 	for _, conversation := range historySync.Data.Conversations {

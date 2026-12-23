@@ -71,6 +71,10 @@ var mediaArchiveColumns = []string{
 
 // migrateMediaArchive adds the archive columns to an existing messages table.
 func migrateMediaArchive(db *sql.DB) error {
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS media_key_history (
+		id TEXT, chat_jid TEXT, media_key BLOB, file_sha256 BLOB, file_enc_sha256 BLOB, direct_path TEXT, replaced_at TIMESTAMP)`); err != nil {
+		return err
+	}
 	for _, col := range mediaArchiveColumns {
 		if _, err := db.Exec("ALTER TABLE messages ADD COLUMN " + col); err != nil &&
 			!strings.Contains(err.Error(), "duplicate column name") {
@@ -336,6 +340,7 @@ type mediaArchiver struct {
 	sweepDone       atomic.Int64
 	sweepTotal      atomic.Int64
 	noAnswerStreak  atomic.Int64
+	unopenedStreak  atomic.Int64 // re-uploaded files in a row that did not open
 	phoneQuietUntil atomic.Int64 // unix seconds; no re-upload requests before this time
 
 	retryTimeout time.Duration
@@ -403,7 +408,10 @@ func (a *mediaArchiver) run(ctx context.Context) {
 			case ref = <-a.backfill:
 			}
 		}
-		if _, err := a.fetch(ctx, ref.ID, ref.ChatJID, true); err != nil {
+		// After three files in a row that the phone uploaded again and that did not open,
+		// the background run stops asking the phone (each request makes it upload a file
+		// for nothing). A fetch asked for by hand still asks.
+		if _, err := a.fetch(ctx, ref.ID, ref.ChatJID, a.unopenedStreak.Load() < 3); err != nil {
 			fmt.Printf("media archive: %s in %s not stored: %v\n", ref.ID, ref.ChatJID, err)
 		}
 	}
@@ -430,6 +438,9 @@ func (a *mediaArchiver) runSweeps(ctx context.Context, first, interval time.Dura
 func (a *mediaArchiver) sweep(ctx context.Context, force bool, chatJID string) int {
 	if !a.sweeping.CompareAndSwap(false, true) {
 		return -1
+	}
+	if n := a.adoptExisting(); n > 0 {
+		fmt.Printf("media archive: %d files that were already on disk are now linked to their messages\n", n)
 	}
 	query := `SELECT id, chat_jid FROM messages
 		WHERE media_type IS NOT NULL AND media_type <> '' AND (local_path IS NULL OR local_path = '')`
@@ -592,6 +603,9 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 		if len(secret) > 0 {
 			answer = fmt.Sprintf("extra key: %d bytes", len(secret))
 		}
+		if unknown := notif.ProtoReflect().GetUnknown(); len(unknown) > 0 {
+			answer += fmt.Sprintf("; %d bytes of fields this program does not know", len(unknown))
+		}
 		_, _ = a.store.db.Exec("UPDATE messages SET direct_path = ?, retry_secret = ?, retry_answer = ? WHERE id = ? AND chat_jid = ?",
 			freshPath, secret, answer, id, chatJID)
 		row.RetrySecret, row.RetryAnswer = secret, answer
@@ -605,8 +619,10 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 			}
 		}
 		if dlErr != nil {
+			a.unopenedStreak.Add(1)
 			return fail(archPending, reasonDownload, fmt.Errorf("the phone uploaded the file again but the download failed: %v", dlErr))
 		}
+		a.unopenedStreak.Store(0)
 	}
 	if len(data) == 0 {
 		return fail(archPending, reasonDownload, errors.New("the download returned an empty file"))
@@ -931,6 +947,29 @@ func registerMediaRoutes(a *mediaArchiver) {
 		_ = json.NewEncoder(w).Encode(v)
 	}
 
+	// POST /api/media/history-probe {"message_id","chat_jid","count"}: ask the phone to
+	// send its current copy of an old message again as history; says what changed.
+	http.HandleFunc("/api/media/history-probe", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MessageID string `json:"message_id"`
+			ChatJID   string `json:"chat_jid"`
+			Count     int    `json:"count"`
+		}
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&req) != nil || req.MessageID == "" || req.ChatJID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "POST message_id and chat_jid"})
+			return
+		}
+		if req.Count < 1 || req.Count > 50 {
+			req.Count = 5
+		}
+		out, err := a.historyProbe(r.Context(), req.MessageID, req.ChatJID, req.Count)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
 	// GET /api/media/status: how much of the media is stored, and why the rest is not.
 	http.HandleFunc("/api/media/status", func(w http.ResponseWriter, r *http.Request) {
 		s, err := a.status()
@@ -1045,4 +1084,31 @@ func mediaInfoJSON(row *mediaRow) map[string]interface{} {
 		"detail":      row.Err,
 		"attempts":    row.Attempts,
 	}
+}
+
+// adoptExisting links files that are already on disk (fetched on demand before the
+// archive existed) to their messages, without asking WhatsApp or the phone for anything.
+func (a *mediaArchiver) adoptExisting() int {
+	rows, err := a.store.db.Query(`SELECT id, chat_jid, media_type, COALESCE(filename, '') FROM messages
+		WHERE media_type IS NOT NULL AND media_type <> '' AND media_type <> 'document' AND (local_path IS NULL OR local_path = '')`)
+	if err != nil {
+		return 0
+	}
+	type found struct{ id, chat, rel string }
+	var hits []found
+	for rows.Next() {
+		var id, chat, mediaType, filename string
+		if rows.Scan(&id, &chat, &mediaType, &filename) != nil {
+			continue
+		}
+		rel := filepath.Join(chatDirName(chat), archiveFileName(mediaType, filename, id))
+		if st, err := os.Stat(filepath.Join(a.root, rel)); err == nil && st.Size() > 0 && !st.IsDir() {
+			hits = append(hits, found{id, chat, rel})
+		}
+	}
+	rows.Close()
+	for _, h := range hits {
+		_ = a.store.markStored(h.id, h.chat, h.rel, "")
+	}
+	return len(hits)
 }

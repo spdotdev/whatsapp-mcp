@@ -518,3 +518,24 @@ func TestPhonesCopyWithTheSameKeyIsRecordedAndNotAskedAgain(t *testing.T) {
 		t.Fatalf("copies %d, answer %q, detail %q", copies, row.ResendAnswer, row.Err)
 	}
 }
+
+// Files fetched before the archive existed are linked to their messages at the start of
+// a run, without a single request to WhatsApp or the phone.
+func TestFilesAlreadyOnDiskAreLinkedWithoutAskingAnyone(t *testing.T) {
+	a, store, wa := newTestArchiver(t)
+	addMedia(t, store, "D1", "111@lid", "image", "image_D1.jpg", false)
+	rel := filepath.Join(chatDirName("111@lid"), archiveFileName("image", "image_D1.jpg", "D1"))
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(a.root, rel)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.root, rel), testPlain, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if n := a.adoptExisting(); n != 1 {
+		t.Fatalf("linked %d files", n)
+	}
+	row := stateOf(t, store, "D1", "111@lid")
+	if row.State != archStored || row.LocalPath != rel || wa.downloads+wa.raws+wa.asks != 0 {
+		t.Fatalf("state %q path %q requests %d", row.State, row.LocalPath, wa.downloads+wa.raws+wa.asks)
+	}
+}

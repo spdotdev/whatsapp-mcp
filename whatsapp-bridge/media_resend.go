@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -58,7 +59,7 @@ func (a *mediaArchiver) askPhoneForCopy(ctx context.Context, row *mediaRow, targ
 	select {
 	case evt := <-ch:
 		return evt, nil
-	case <-time.After(a.retryTimeout):
+	case <-time.After(10 * time.Second): // the phone answers within a second or two, or not at all
 		return nil, errPhoneNoAnswer
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -84,11 +85,8 @@ func (a *mediaArchiver) tryPhoneCopy(ctx context.Context, row *mediaRow, mt what
 	}
 	var evt *events.Message
 	var err error
-	for _, target := range a.targets(row) {
-		evt, err = a.requestCopy(ctx, row, target)
-		if err == nil || !errors.Is(err, errPhoneNoAnswer) {
-			break
-		}
+	if targets := a.targets(row); len(targets) > 0 {
+		evt, err = a.requestCopy(ctx, row, targets[0])
 	}
 	record := func(answer string) string {
 		_, _ = a.store.db.Exec("UPDATE messages SET resend_answer = ? WHERE id = ? AND chat_jid = ?", answer, row.ID, row.ChatJID)
@@ -97,7 +95,7 @@ func (a *mediaArchiver) tryPhoneCopy(ctx context.Context, row *mediaRow, mt what
 	}
 	if err != nil {
 		if errors.Is(err, errPhoneNoAnswer) {
-			return nil, "phone's own copy: no answer" // not recorded, so it is asked again
+			return nil, record("the phone sent no copy (no answer, or an answer without the message)")
 		}
 		return nil, "phone's own copy: " + err.Error()
 	}
@@ -145,4 +143,61 @@ func (a *mediaArchiver) tryPhoneCopy(ctx context.Context, row *mediaRow, mt what
 		}
 	}
 	return nil, record(answer+"; fetch with the copy's values failed") + ": " + strings.Join(notes, " | ")
+}
+
+// onDemandHistory* count the older history the phone sent because it was asked to.
+var onDemandHistoryEvents, onDemandHistoryMessages atomic.Int64
+
+// historyProbe asks the phone to send again, as history, the messages just before the
+// message that follows the given one in its chat (so the given one is among them). The
+// phone's current copy then comes in through the normal history path; when its file key
+// differs from the stored one, the old key is kept in media_key_history and the new one
+// is used from then on. It reports what changed, never a key.
+func (a *mediaArchiver) historyProbe(ctx context.Context, id, chatJID string, count int) (map[string]interface{}, error) {
+	row, err := a.store.loadMediaRow(id, chatJID)
+	if err != nil {
+		return nil, fmt.Errorf("message not found: %v", err)
+	}
+	var anchorID string
+	var anchorTime time.Time
+	var anchorFromMe bool
+	err = a.store.db.QueryRow(
+		`SELECT id, timestamp, is_from_me FROM messages WHERE chat_jid = ? AND timestamp >= (SELECT timestamp FROM messages WHERE id = ? AND chat_jid = ?)
+			AND id <> ? ORDER BY timestamp ASC LIMIT 1`, chatJID, id, chatJID, id).Scan(&anchorID, &anchorTime, &anchorFromMe)
+	if err != nil {
+		return nil, fmt.Errorf("no later message in this chat to ask from: %v", err)
+	}
+	chat, err := types.ParseJID(chatJID)
+	if err != nil {
+		return nil, err
+	}
+	eventsBefore, messagesBefore := onDemandHistoryEvents.Load(), onDemandHistoryMessages.Load()
+	info := &types.MessageInfo{ID: anchorID, Timestamp: anchorTime, MessageSource: types.MessageSource{Chat: chat, IsFromMe: anchorFromMe}}
+	if _, err := a.client.SendPeerMessage(ctx, a.client.BuildHistorySyncRequest(info, count)); err != nil {
+		return nil, fmt.Errorf("send request: %w", err)
+	}
+	deadline := time.Now().Add(40 * time.Second)
+	for time.Now().Before(deadline) && onDemandHistoryEvents.Load() == eventsBefore {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	time.Sleep(2 * time.Second) // let the history be stored
+	after, err := a.store.loadMediaRow(id, chatJID)
+	if err != nil {
+		return nil, err
+	}
+	var kept int
+	_ = a.store.db.QueryRow("SELECT COUNT(*) FROM media_key_history WHERE id = ? AND chat_jid = ?", id, chatJID).Scan(&kept)
+	return map[string]interface{}{
+		"asked_from_message":        anchorID,
+		"history_answers":           onDemandHistoryEvents.Load() - eventsBefore,
+		"history_messages_received": onDemandHistoryMessages.Load() - messagesBefore,
+		"key_changed":               !bytes.Equal(row.MediaKey, after.MediaKey),
+		"file_checksum_changed":     !bytes.Equal(row.SHA256, after.SHA256),
+		"link_changed":              row.DirectPath != after.DirectPath,
+		"old_keys_kept":             kept,
+	}, nil
 }
