@@ -64,6 +64,8 @@ var mediaArchiveColumns = []string{
 	"archive_error TEXT",
 	"archive_attempts INTEGER NOT NULL DEFAULT 0",
 	"archive_last_try TIMESTAMP",
+	"retry_secret BLOB", // extra key the phone sent with a re-upload answer (never logged)
+	"retry_answer TEXT", // what the phone's last re-upload answer carried: "extra key: N bytes" or "no extra key"
 }
 
 // migrateMediaArchive adds the archive columns to an existing messages table.
@@ -247,6 +249,8 @@ type mediaRow struct {
 	Sender, SenderJID             string
 	LocalPath, State, Reason, Err string
 	Attempts                      int
+	RetrySecret                   []byte
+	RetryAnswer                   string
 }
 
 func (store *MessageStore) loadMediaRow(id, chatJID string) (*mediaRow, error) {
@@ -256,10 +260,10 @@ func (store *MessageStore) loadMediaRow(id, chatJID string) (*mediaRow, error) {
 	var fromMe sql.NullBool
 	err := store.db.QueryRow(
 		`SELECT media_type, filename, url, direct_path, mime_type, media_key, file_sha256, file_enc_sha256, file_length,
-			is_from_me, sender, sender_jid, local_path, archive_state, archive_reason, archive_error, archive_attempts
+			is_from_me, sender, sender_jid, local_path, archive_state, archive_reason, archive_error, archive_attempts, retry_secret, COALESCE(retry_answer, '')
 		FROM messages WHERE id = ? AND chat_jid = ?`, id, chatJID,
 	).Scan(&mediaType, &filename, &url, &directPath, &mime, &r.MediaKey, &r.SHA256, &r.EncSHA256, &length,
-		&fromMe, &sender, &senderJID, &localPath, &state, &reason, &errText, &r.Attempts)
+		&fromMe, &sender, &senderJID, &localPath, &state, &reason, &errText, &r.Attempts, &r.RetrySecret, &r.RetryAnswer)
 	if err != nil {
 		return nil, err
 	}
@@ -542,6 +546,11 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 		if errors.Is(dlErr, whatsmeow.ErrInvalidMediaEncSHA256) {
 			// The file on the server is another upload than the one the message names.
 			data, dlErr = a.downloadReuploaded(ctx, directPath, row, mt)
+			if dlErr != nil && row.RetryAnswer == "" {
+				// What the phone's answer carried besides the link was never recorded
+				// for this message: ask once more so it is.
+				dlErr = fmt.Errorf("%w (%v)", whatsmeow.ErrMediaDownloadFailedWith404, dlErr)
+			}
 		}
 	} else {
 		dlErr = whatsmeow.ErrMediaDownloadFailedWith404 // no link at all: only the phone can help
@@ -566,7 +575,14 @@ func (a *mediaArchiver) fetch(ctx context.Context, id, chatJID string, askPhone 
 		freshPath = notif.GetDirectPath()
 		// Keep the new link at once: if the download fails, the next try uses it
 		// instead of making the phone upload the file a second time.
-		_, _ = a.store.db.Exec("UPDATE messages SET direct_path = ? WHERE id = ? AND chat_jid = ?", freshPath, id, chatJID)
+		secret := notif.GetMessageSecret()
+		answer := "no extra key"
+		if len(secret) > 0 {
+			answer = fmt.Sprintf("extra key: %d bytes", len(secret))
+		}
+		_, _ = a.store.db.Exec("UPDATE messages SET direct_path = ?, retry_secret = ?, retry_answer = ? WHERE id = ? AND chat_jid = ?",
+			freshPath, secret, answer, id, chatJID)
+		row.RetrySecret, row.RetryAnswer = secret, answer
 		data, dlErr = a.downloadReuploaded(ctx, freshPath, row, mt)
 		if dlErr != nil {
 			return fail(archPending, reasonDownload, fmt.Errorf("the phone uploaded the file again but the download failed: %v", dlErr))
@@ -622,6 +638,13 @@ func (a *mediaArchiver) downloadReuploaded(ctx context.Context, directPath strin
 		if err == nil {
 			return data, nil
 		}
+		// The phone may send an extra key with its answer; try it as the file's key.
+		// Only a result with the message's own file checksum is ever accepted.
+		if len(row.RetrySecret) > 0 && len(row.SHA256) == 32 {
+			if data, kerr := openMedia(raw, row.RetrySecret, mt, row.SHA256); kerr == nil {
+				return data, nil
+			}
+		}
 		head := raw
 		if len(head) > 8 {
 			head = head[:8]
@@ -629,7 +652,11 @@ func (a *mediaArchiver) downloadReuploaded(ctx context.Context, directPath strin
 		notes = append(notes, fmt.Sprintf("%s: %v (got %d bytes, starts %x; the message says the file is %d bytes, so %d encrypted)",
 			src.name, err, len(raw), head, row.FileLength, (row.FileLength/16+1)*16+10))
 	}
-	return nil, fmt.Errorf("%s; link has parameters: %v", strings.Join(notes, "; "), strings.Contains(directPath, "?"))
+	answer := row.RetryAnswer
+	if answer == "" {
+		answer = "not recorded"
+	}
+	return nil, fmt.Errorf("%s; link has parameters: %v; phone's answer: %s", strings.Join(notes, "; "), strings.Contains(directPath, "?"), answer)
 }
 
 // plainDownload fetches a direct path exactly as given, without the library's parameters.
