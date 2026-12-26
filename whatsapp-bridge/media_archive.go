@@ -10,6 +10,7 @@ package main
 // gone from WhatsApp's servers and from the phone cannot be fetched by any linked device.
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -1089,8 +1090,8 @@ func mediaInfoJSON(row *mediaRow) map[string]interface{} {
 // adoptExisting links files that are already on disk (fetched on demand before the
 // archive existed) to their messages, without asking WhatsApp or the phone for anything.
 func (a *mediaArchiver) adoptExisting() int {
-	rows, err := a.store.db.Query(`SELECT id, chat_jid, media_type, COALESCE(filename, '') FROM messages
-		WHERE media_type IS NOT NULL AND media_type <> '' AND media_type <> 'document' AND (local_path IS NULL OR local_path = '')`)
+	rows, err := a.store.db.Query(`SELECT id, chat_jid, media_type, COALESCE(filename, ''), file_sha256 FROM messages
+		WHERE media_type IS NOT NULL AND media_type <> '' AND (local_path IS NULL OR local_path = '')`)
 	if err != nil {
 		return 0
 	}
@@ -1098,11 +1099,17 @@ func (a *mediaArchiver) adoptExisting() int {
 	var hits []found
 	for rows.Next() {
 		var id, chat, mediaType, filename string
-		if rows.Scan(&id, &chat, &mediaType, &filename) != nil {
+		var sum []byte
+		if rows.Scan(&id, &chat, &mediaType, &filename, &sum) != nil {
 			continue
 		}
 		rel := filepath.Join(chatDirName(chat), archiveFileName(mediaType, filename, id))
 		if st, err := os.Stat(filepath.Join(a.root, rel)); err == nil && st.Size() > 0 && !st.IsDir() {
+			// A document (its name was chosen by the sender) is linked only when it is
+			// proven to be the message's file.
+			if mediaType == "document" && !fileHasSHA256(filepath.Join(a.root, rel), sum) {
+				continue
+			}
 			hits = append(hits, found{id, chat, rel})
 		}
 	}
@@ -1111,4 +1118,21 @@ func (a *mediaArchiver) adoptExisting() int {
 		_ = a.store.markStored(h.id, h.chat, h.rel, "")
 	}
 	return len(hits)
+}
+
+// fileHasSHA256 says whether the file on disk has the given checksum, reading it in pieces.
+func fileHasSHA256(path string, want []byte) bool {
+	if len(want) != sha256.Size {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return bytes.Equal(h.Sum(nil), want)
 }

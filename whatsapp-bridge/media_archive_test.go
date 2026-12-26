@@ -539,3 +539,25 @@ func TestFilesAlreadyOnDiskAreLinkedWithoutAskingAnyone(t *testing.T) {
 		t.Fatalf("state %q path %q requests %d", row.State, row.LocalPath, wa.downloads+wa.raws+wa.asks)
 	}
 }
+
+// A document on disk (copied from the phone) is linked when its checksum is the
+// message's, and left alone when it is another file.
+func TestDocumentOnDiskIsLinkedOnlyWhenItIsTheRightFile(t *testing.T) {
+	a, store, _ := newTestArchiver(t)
+	for id, body := range map[string][]byte{"DOC1": testPlain, "DOC2": []byte("another file")} {
+		addMedia(t, store, id, "111@lid", "document", "offer.pdf", false)
+		abs := filepath.Join(a.root, chatDirName("111@lid"), archiveFileName("document", "offer.pdf", id))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := a.adoptExisting(); n != 1 {
+		t.Fatalf("linked %d documents", n)
+	}
+	if stateOf(t, store, "DOC1", "111@lid").State != archStored || stateOf(t, store, "DOC2", "111@lid").State == archStored {
+		t.Fatal("the wrong document was linked")
+	}
+}
