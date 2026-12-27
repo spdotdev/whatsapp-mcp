@@ -182,3 +182,16 @@ func TestAPersonKeepsOnePair(t *testing.T) {
 		}
 	}
 }
+
+func TestTwoMessagesInTheLastSecondGiveOneLine(t *testing.T) {
+	store := twinStore(t, true)
+	if err := store.StoreMessage("OTHER2", otherPN, "31600000002", "again", time.Unix(250, 0), false, "", "", "", nil, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, sort := range []string{"last_active", "name"} {
+		chats, err := store.ListChats("", 20, 0, true, sort)
+		if err != nil || len(chats) != 3 {
+			t.Errorf("%s: %+v %v", sort, chats, err)
+		}
+	}
+}

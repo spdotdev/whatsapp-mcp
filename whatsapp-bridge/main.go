@@ -441,6 +441,8 @@ func (store *MessageStore) ListChats(query string, limit, page int, includeLastM
 		pattern := "%" + query + "%"
 		params = append(params, pattern, pattern, pattern, pattern)
 	}
+	// Two messages in the chat's last second would otherwise give the chat two lines.
+	sb.WriteString(" GROUP BY chats.jid")
 	orderBy := "chats.last_message_time DESC"
 	if sortBy != "last_active" {
 		orderBy = "shown_name"
