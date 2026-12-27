@@ -1300,13 +1300,18 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 
 	// Extract text content
-	content := extractTextContent(msg.Message)
+	content := messageText(msg.Message)
 
 	// Extract media info
 	mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg.Message, msg.Info.ID)
 
 	// Skip if there's no content and no media
 	if content == "" && mediaType == "" {
+		// Named in the log, so a kind of message that gets lost can be seen.
+		if msg.Message.GetProtocolMessage() == nil {
+			fmt.Printf("[%s] not stored: %s (id %s, from me: %v)\n", msg.Info.Timestamp.Format("2006-01-02 15:04:05"),
+				messageKinds(msg.Message), msg.Info.ID, msg.Info.IsFromMe)
+		}
 		return
 	}
 
@@ -1357,7 +1362,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	// Auto-responder hook (event-driven, allowlisted, dry-run-safe; see responder.go).
 	// It answers plain text only, never the text under a picture or file.
 	if mediaType == "" {
-		maybeAutoRespond(client, msg, content)
+		maybeAutoRespond(client, msg, extractTextContent(msg.Message))
 	}
 }
 
@@ -2287,7 +2292,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Extract text content
-				content := extractTextContent(msg.Message.Message)
+				content := messageText(msg.Message.Message)
 
 				// Message ID (needed by extractMediaInfo below to keep media filenames
 				// unique per message, not just per download-second)
