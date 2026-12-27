@@ -1443,7 +1443,7 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int, handler http.Handler) {
 	// Handler for sending messages
 	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
@@ -1844,7 +1844,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := http.ListenAndServe(serverAddr, handler); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
@@ -1866,6 +1866,15 @@ func main() {
 	if err := os.MkdirAll("store", 0755); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
 		return
+	}
+
+	accountCfg, err := accountConfigFromEnv()
+	if err != nil {
+		logger.Errorf("Bad account settings: %v", err)
+		os.Exit(1)
+	}
+	if accountCfg != nil {
+		accountCfg.useDeviceName()
 	}
 
 	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
@@ -1959,6 +1968,11 @@ func main() {
 		}
 	})
 
+	if accountCfg != nil {
+		runNamedAccount(*accountCfg, client, messageStore, logger)
+		return
+	}
+
 	// Create channel to track connection success
 	connected := make(chan bool, 1)
 
@@ -2024,7 +2038,7 @@ func main() {
 	go archiver.run(context.Background())
 	go archiver.runSweeps(context.Background(), 45*time.Second, 30*time.Minute)
 
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, 8080, nil)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -2038,6 +2052,37 @@ func main() {
 	fmt.Println("Disconnecting...")
 	// Disconnect client
 	client.Disconnect()
+}
+
+// runNamedAccount serves the API first and links on request (account.go).
+func runNamedAccount(cfg accountConfig, client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) {
+	acc := newAccount(cfg, client, "store", logger)
+	client.PrePairCallback = acc.allowPairing
+	client.AddEventHandler(acc.handleEvent)
+
+	archiver = newMediaArchiver(client, messageStore, "store")
+	registerMediaRoutes(archiver)
+	go archiver.run(context.Background())
+	go archiver.runSweeps(context.Background(), 45*time.Second, 30*time.Minute)
+
+	startRESTServer(client, messageStore, 8080, acc.handler(http.DefaultServeMux))
+	if err := acc.start(); err != nil {
+		logger.Errorf("Failed to connect: %v", err)
+		os.Exit(1)
+	}
+
+	exitChan := make(chan os.Signal, 1)
+	signal.Notify(exitChan, syscall.SIGINT, syscall.SIGTERM)
+	<-exitChan
+	client.Disconnect()
+}
+
+// ownUser is the user part of the linked number, empty when nothing is linked.
+func ownUser(client *whatsmeow.Client) string {
+	if id := client.Store.ID; id != nil {
+		return id.User
+	}
+	return ""
 }
 
 // GetChatName determines the appropriate name for a chat based on JID and other info
@@ -2196,7 +2241,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					historyMsgID = *msg.Message.Key.ID
 				}
 
-				if err := recordHistoryReactions(messageStore, chatJID, jid.User, client.Store.ID.User, msg.Message); err != nil {
+				if err := recordHistoryReactions(messageStore, chatJID, jid.User, ownUser(client), msg.Message); err != nil {
 					logger.Warnf("Failed to store history reactions: %v", err)
 				}
 
@@ -2227,7 +2272,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
 						sender = *msg.Message.Key.Participant
 					} else if isFromMe {
-						sender = client.Store.ID.User
+						sender = ownUser(client)
 					} else {
 						sender = jid.User
 					}
