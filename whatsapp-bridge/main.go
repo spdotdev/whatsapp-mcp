@@ -931,6 +931,44 @@ func revokeWhatsAppMessage(client *whatsmeow.Client, chatJID string, messageID s
 	return true, fmt.Sprintf("Message %s revoked in chat %s", messageID, chatJID)
 }
 
+// messageContext gives the text and the ContextInfo of a message that mentions people or answers a
+// message. In a group the people are looked up first, because WhatsApp addresses them by LID there.
+// Without mentions and reply the ContextInfo is nil and the text stays as it is.
+func messageContext(client *whatsmeow.Client, store *MessageStore, recipient types.JID, message string, mentions []string, replyTo string) (string, *waProto.ContextInfo, error) {
+	if len(mentions) == 0 && replyTo == "" {
+		return message, nil, nil
+	}
+	var participants []types.GroupParticipant
+	if recipient.Server == types.GroupServer {
+		info, err := client.GetGroupInfo(context.Background(), recipient)
+		if err != nil {
+			return "", nil, fmt.Errorf("Error reading group members for the mention or reply: %v", err)
+		}
+		participants = info.Participants
+	}
+	text := message
+	ctxInfo := &waProto.ContextInfo{}
+	if len(mentions) > 0 {
+		var jids []string
+		var err error
+		text, jids, err = applyMentions(message, mentions, participants)
+		if err != nil {
+			return "", nil, fmt.Errorf("Mention error: %v", err)
+		}
+		ctxInfo.MentionedJID = jids
+	}
+	if replyTo != "" {
+		var own types.JID
+		if client.Store.ID != nil {
+			own = client.Store.ID.ToNonAD()
+		}
+		if err := applyReply(ctxInfo, store, replyTo, recipient, own, participants); err != nil {
+			return "", nil, fmt.Errorf("Reply error: %v", err)
+		}
+	}
+	return text, ctxInfo, nil
+}
+
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, store *MessageStore, recipient string, message string, mediaPath string, mentions []string, replyTo string) (bool, string) {
 	if !client.IsConnected() {
@@ -1089,34 +1127,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, store *MessageStore, recipien
 		}
 	} else if len(mentions) > 0 || replyTo != "" {
 		// A real mention or a reply needs an ExtendedTextMessage with a ContextInfo (see mentions.go and reply.go).
-		// In a group the people are looked up first, because WhatsApp addresses them by LID there.
-		var participants []types.GroupParticipant
-		if recipientJID.Server == types.GroupServer {
-			info, err := client.GetGroupInfo(context.Background(), recipientJID)
-			if err != nil {
-				return false, fmt.Sprintf("Error reading group members for the mention or reply: %v", err)
-			}
-			participants = info.Participants
-		}
-		text := message
-		ctxInfo := &waProto.ContextInfo{}
-		if len(mentions) > 0 {
-			var jids []string
-			var err error
-			text, jids, err = applyMentions(message, mentions, participants)
-			if err != nil {
-				return false, fmt.Sprintf("Mention error: %v", err)
-			}
-			ctxInfo.MentionedJID = jids
-		}
-		if replyTo != "" {
-			var own types.JID
-			if client.Store.ID != nil {
-				own = client.Store.ID.ToNonAD()
-			}
-			if err := applyReply(ctxInfo, store, replyTo, recipientJID, own, participants); err != nil {
-				return false, fmt.Sprintf("Reply error: %v", err)
-			}
+		text, ctxInfo, err := messageContext(client, store, recipientJID, message, mentions, replyTo)
+		if err != nil {
+			return false, err.Error()
 		}
 		msg.ExtendedTextMessage = &waProto.ExtendedTextMessage{
 			Text:        proto.String(text),
@@ -1489,6 +1502,8 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Message: message,
 		})
 	})
+
+	registerPictureRoutes(http.DefaultServeMux, client, messageStore)
 
 	// Handler for downloading media
 	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
@@ -2034,6 +2049,7 @@ func main() {
 	// Start REST API server
 	// The media archive: store every file on this server (media_archive.go).
 	archiver = newMediaArchiver(client, messageStore, "store")
+	pictureTmp = "store" // the service may not write anywhere else
 	registerMediaRoutes(archiver)
 	go archiver.run(context.Background())
 	go archiver.runSweeps(context.Background(), 45*time.Second, 30*time.Minute)
