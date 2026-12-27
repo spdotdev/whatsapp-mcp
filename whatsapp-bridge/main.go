@@ -875,7 +875,17 @@ func extractTextContent(msg *waProto.Message) string {
 		return extendedText.GetText()
 	}
 
-	// For now, we're ignoring non-text messages
+	// The text under a picture, video or document.
+	switch {
+	case msg.GetImageMessage() != nil:
+		return msg.GetImageMessage().GetCaption()
+	case msg.GetVideoMessage() != nil:
+		return msg.GetVideoMessage().GetCaption()
+	case msg.GetDocumentMessage() != nil:
+		return msg.GetDocumentMessage().GetCaption()
+	case msg.GetDocumentWithCaptionMessage() != nil:
+		return extractTextContent(msg.GetDocumentWithCaptionMessage().GetMessage())
+	}
 	return ""
 }
 
@@ -1314,7 +1324,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	}
 
 	// Auto-responder hook (event-driven, allowlisted, dry-run-safe; see responder.go).
-	maybeAutoRespond(client, msg, content)
+	// It answers plain text only, never the text under a picture or file.
+	if mediaType == "" {
+		maybeAutoRespond(client, msg, content)
+	}
 }
 
 // handleCallOffer records an incoming/outgoing call offer.
@@ -2241,14 +2254,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Extract text content
-				var content string
-				if msg.Message.Message != nil {
-					if conv := msg.Message.Message.GetConversation(); conv != "" {
-						content = conv
-					} else if ext := msg.Message.Message.GetExtendedTextMessage(); ext != nil {
-						content = ext.GetText()
-					}
-				}
+				content := extractTextContent(msg.Message.Message)
 
 				// Message ID (needed by extractMediaInfo below to keep media filenames
 				// unique per message, not just per download-second)

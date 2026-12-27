@@ -273,3 +273,23 @@ func TestAPictureThatDoesNotLeaveSaysSoAndAnUnclearSendSaysNeither(t *testing.T)
 		t.Fatal("something was sent")
 	}
 }
+
+func ptrTo(s string) *string { return &s }
+
+func TestTheTextUnderAPictureIsStored(t *testing.T) {
+	caption := ptrTo("Kijk *hier*")
+	doc := &waProto.Message{DocumentMessage: &waProto.DocumentMessage{Caption: caption}}
+	for name, msg := range map[string]*waProto.Message{
+		"image":    {ImageMessage: &waProto.ImageMessage{Caption: caption}},
+		"video":    {VideoMessage: &waProto.VideoMessage{Caption: caption}},
+		"document": doc,
+		"wrapped":  {DocumentWithCaptionMessage: &waProto.FutureProofMessage{Message: doc}},
+	} {
+		if got := extractTextContent(msg); got != *caption {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	if got := extractTextContent(&waProto.Message{ImageMessage: &waProto.ImageMessage{}}); got != "" {
+		t.Errorf("picture without text: %q", got)
+	}
+}
