@@ -1,3 +1,4 @@
+import inspect
 from typing import List, Dict, Any, Optional
 from mcp.server.fastmcp import FastMCP
 from whatsapp import (
@@ -18,9 +19,28 @@ from whatsapp import (
 )
 
 # Initialize FastMCP server
-mcp = FastMCP("whatsapp")
+# This server talks to one bridge, the one of the private number. Business messages go from the work number through the
+# connector (admin.scuttle.dev/whatsapp/mcp, account "work"), never from here.
+NUMBER = "PRIVATE WhatsApp, +31 6 34500328"
+mcp = FastMCP(
+    "whatsapp",
+    instructions=(
+        f"Every tool here reads and sends with the {NUMBER}. Never use it for a business message: those go from the "
+        "work number, +31 6 1823 3175, through the Scuttle WhatsApp connector with account \"work\"."
+    ),
+)
 
-@mcp.tool()
+
+def tool(sends: bool = False):
+    """Register a tool whose description starts with the number it uses."""
+    def register(fn):
+        lead = f"[{NUMBER}] " + ("Never for a business message. " if sends else "")
+        return mcp.tool(description=lead + inspect.cleandoc(fn.__doc__ or ""))(fn)
+    return register
+
+
+
+@tool()
 def search_contacts(query: str) -> List[Dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
     
@@ -30,7 +50,7 @@ def search_contacts(query: str) -> List[Dict[str, Any]]:
     contacts = whatsapp_search_contacts(query)
     return contacts
 
-@mcp.tool()
+@tool()
 def list_messages(
     after: Optional[str] = None,
     before: Optional[str] = None,
@@ -71,7 +91,7 @@ def list_messages(
     )
     return messages
 
-@mcp.tool()
+@tool()
 def list_chats(
     query: Optional[str] = None,
     limit: int = 20,
@@ -97,7 +117,7 @@ def list_chats(
     )
     return chats
 
-@mcp.tool()
+@tool()
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by JID.
     
@@ -108,7 +128,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]
     chat = whatsapp_get_chat(chat_jid, include_last_message)
     return chat
 
-@mcp.tool()
+@tool()
 def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by sender phone number.
     
@@ -118,7 +138,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
     return chat
 
-@mcp.tool()
+@tool()
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str, Any]]:
     """Get all WhatsApp chats involving the contact.
     
@@ -130,7 +150,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Dict[str
     chats = whatsapp_get_contact_chats(jid, limit, page)
     return chats
 
-@mcp.tool()
+@tool()
 def get_last_interaction(jid: str) -> str:
     """Get most recent WhatsApp message involving the contact.
     
@@ -140,7 +160,7 @@ def get_last_interaction(jid: str) -> str:
     message = whatsapp_get_last_interaction(jid)
     return message
 
-@mcp.tool()
+@tool()
 def get_message_context(
     message_id: str,
     before: int = 5,
@@ -156,7 +176,7 @@ def get_message_context(
     context = whatsapp_get_message_context(message_id, before, after)
     return context
 
-@mcp.tool()
+@tool(sends=True)
 def send_message(
     recipient: str,
     message: str,
@@ -192,10 +212,11 @@ def send_message(
     success, status_message = whatsapp_send_message(recipient, message, mentions, reply_to)
     return {
         "success": success,
-        "message": status_message
+        "message": status_message,
+        "sent_from": NUMBER
     }
 
-@mcp.tool()
+@tool(sends=True)
 def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
     
@@ -212,10 +233,11 @@ def send_file(recipient: str, media_path: str) -> Dict[str, Any]:
     success, status_message = whatsapp_send_file(recipient, media_path)
     return {
         "success": success,
-        "message": status_message
+        "message": status_message,
+        "sent_from": NUMBER
     }
 
-@mcp.tool()
+@tool(sends=True)
 def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     """Send any audio file as a WhatsApp audio message to the specified recipient. For group messages use the JID. If it errors due to ffmpeg not being installed, use send_file instead.
     
@@ -230,10 +252,11 @@ def send_audio_message(recipient: str, media_path: str) -> Dict[str, Any]:
     success, status_message = whatsapp_audio_voice_message(recipient, media_path)
     return {
         "success": success,
-        "message": status_message
+        "message": status_message,
+        "sent_from": NUMBER
     }
 
-@mcp.tool()
+@tool()
 def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
     """Download media from a WhatsApp message and get the local file path.
     
@@ -258,7 +281,7 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "message": "Failed to download media"
         }
 
-@mcp.tool()
+@tool()
 def delete_message(message_id: str, chat_jid: str) -> Dict[str, Any]:
     """Revoke ("delete for everyone") a WhatsApp message you previously sent.
 
@@ -289,7 +312,7 @@ def delete_message(message_id: str, chat_jid: str) -> Dict[str, Any]:
         "message": status_message
     }
 
-@mcp.tool()
+@tool()
 def list_calls(
     chat_jid: Optional[str] = None,
     after: Optional[str] = None,
