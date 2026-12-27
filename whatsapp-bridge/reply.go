@@ -43,8 +43,9 @@ func buildReplyContext(quotedID, quotedText string, quotedSender types.JID) *waP
 func applyReply(ctx *waProto.ContextInfo, store *MessageStore, quotedID string, chatJID, own types.JID, participants []types.GroupParticipant) error {
 	var sender, content string
 	var isFromMe bool
-	err := store.db.QueryRow(`SELECT sender, content, is_from_me FROM messages WHERE id = ? AND chat_jid = ?`,
-		quotedID, chatJID.String()).Scan(&sender, &content, &isFromMe)
+	id, twin := store.bothIDs(chatJID.String())
+	err := store.db.QueryRow(`SELECT sender, content, is_from_me FROM messages WHERE id = ? AND chat_jid IN (?, ?) LIMIT 1`,
+		quotedID, id, twin).Scan(&sender, &content, &isFromMe)
 	if err == sql.ErrNoRows {
 		return fmt.Errorf("message %s not found in chat %s, cannot reply to it", quotedID, chatJID)
 	}

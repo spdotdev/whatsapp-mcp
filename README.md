@@ -155,6 +155,10 @@ message's ID so you can revoke it later.
 > only honored against the **`@lid`** JID — revoking against the `@s.whatsapp.net` form returns
 > success but the message stays on your phone. Use the `@lid` chat JID for self-chat deletes.
 
+> **Reading:** both forms are read as one chat. Any read by either id returns the messages of
+> both, and `list_chats` shows the chat once. Each message keeps the `chat_jid` it is stored
+> under, so use that one for deleting and for files (`whatsapp-bridge/chat_twins.go`).
+>
 > **Recovering IDs for old messages:** the bridge does **not** store messages it sent itself
 > (a device never receives an echo of its own outgoing message), so those have no local ID and
 > can't be revoked. Messages sent from your **phone** while the bridge is running are captured

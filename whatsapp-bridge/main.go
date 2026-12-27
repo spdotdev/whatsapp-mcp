@@ -109,7 +109,7 @@ func newMessageStoreAt(path string) (*MessageStore, error) {
 			end_time TIMESTAMP,
 			duration_seconds INTEGER
 		);
-	` + reactionsSchema)
+	` + reactionsSchema + chatTwinsSchema)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("failed to create tables: %v", err)
@@ -425,20 +425,25 @@ func timeStr(t time.Time) string {
 // ListChats mirrors whatsapp.py's list_chats query exactly.
 func (store *MessageStore) ListChats(query string, limit, page int, includeLastMessage bool, sortBy string) ([]ChatJSON, error) {
 	sb := strings.Builder{}
+	// A private chat stored under both its ids is one line: the id that was used last. A
+	// name known for only one of the two is used for both.
+	sb.WriteString(`SELECT chats.jid, ` + chatNameSQL + ` AS shown_name, chats.last_message_time, `)
 	if includeLastMessage {
-		sb.WriteString(`SELECT chats.jid, chats.name, chats.last_message_time, messages.content as last_message, messages.sender as last_sender, messages.is_from_me as last_is_from_me FROM chats`)
+		sb.WriteString(`messages.content as last_message, messages.sender as last_sender, messages.is_from_me as last_is_from_me FROM chats`)
 		sb.WriteString(` LEFT JOIN messages ON chats.jid = messages.chat_jid AND chats.last_message_time = messages.timestamp`)
 	} else {
-		sb.WriteString(`SELECT chats.jid, chats.name, chats.last_message_time, NULL as last_message, NULL as last_sender, NULL as last_is_from_me FROM chats`)
+		sb.WriteString(`NULL as last_message, NULL as last_sender, NULL as last_is_from_me FROM chats`)
 	}
+	sb.WriteString(chatTwinJoinSQL + ` WHERE ` + chatIsNewestSQL)
 	var params []interface{}
 	if query != "" {
-		sb.WriteString(` WHERE (LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)`)
-		params = append(params, "%"+query+"%", "%"+query+"%")
+		sb.WriteString(` AND (LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ? OR LOWER(twin_chat.name) LIKE LOWER(?) OR twin_chat.jid LIKE ?)`)
+		pattern := "%" + query + "%"
+		params = append(params, pattern, pattern, pattern, pattern)
 	}
 	orderBy := "chats.last_message_time DESC"
 	if sortBy != "last_active" {
-		orderBy = "chats.name"
+		orderBy = "shown_name"
 	}
 	sb.WriteString(" ORDER BY " + orderBy)
 	sb.WriteString(" LIMIT ? OFFSET ?")
@@ -493,16 +498,29 @@ func scanChats(rows *sql.Rows) ([]ChatJSON, error) {
 	return result, nil
 }
 
-// GetChat mirrors whatsapp.py's get_chat query exactly.
+// Both ids of a private chat read as one (chat_twins.go).
+const (
+	chatTwinJoinSQL = ` LEFT JOIN chat_twins ON chat_twins.jid = chats.jid LEFT JOIN chats AS twin_chat ON twin_chat.jid = chat_twins.twin`
+	chatIsNewestSQL = `(twin_chat.jid IS NULL OR chats.last_message_time > twin_chat.last_message_time
+		OR (chats.last_message_time IS twin_chat.last_message_time AND chats.jid < twin_chat.jid)
+		OR (twin_chat.last_message_time IS NULL AND chats.last_message_time IS NOT NULL))`
+	// A chat without a real name carries the person's number as its name.
+	chatNameSQL = `CASE WHEN COALESCE(twin_chat.name, '') <> '' AND COALESCE(chats.name, '') NOT GLOB '*[^0-9]*'
+		THEN twin_chat.name ELSE chats.name END`
+)
+
+// GetChat returns one chat by either of its ids.
 func (store *MessageStore) GetChat(jid string, includeLastMessage bool) (*ChatJSON, error) {
-	q := `SELECT c.jid, c.name, c.last_message_time, m.content as last_message, m.sender as last_sender, m.is_from_me as last_is_from_me FROM chats c`
+	id, twin := store.bothIDs(jid)
+	q := `SELECT chats.jid, ` + chatNameSQL + `, chats.last_message_time, `
 	if includeLastMessage {
-		q += ` LEFT JOIN messages m ON c.jid = m.chat_jid AND c.last_message_time = m.timestamp`
+		q += `messages.content as last_message, messages.sender as last_sender, messages.is_from_me as last_is_from_me FROM chats`
+		q += ` LEFT JOIN messages ON chats.jid = messages.chat_jid AND chats.last_message_time = messages.timestamp`
 	} else {
-		q = `SELECT c.jid, c.name, c.last_message_time, NULL as last_message, NULL as last_sender, NULL as last_is_from_me FROM chats c`
+		q += `NULL as last_message, NULL as last_sender, NULL as last_is_from_me FROM chats`
 	}
-	q += ` WHERE c.jid = ?`
-	rows, err := store.db.Query(q, jid)
+	q += chatTwinJoinSQL + ` WHERE chats.jid IN (?, ?) AND ` + chatIsNewestSQL
+	rows, err := store.db.Query(q, id, twin)
 	if err != nil {
 		return nil, err
 	}
@@ -514,6 +532,7 @@ func (store *MessageStore) GetChat(jid string, includeLastMessage bool) (*ChatJS
 	if len(chats) == 0 {
 		return nil, nil
 	}
+	chats[0].JID = jid // the id that was asked for, also when the other one is newer
 	return &chats[0], nil
 }
 
@@ -523,8 +542,10 @@ func (store *MessageStore) GetDirectChatByContact(phone string) (*ChatJSON, erro
 		SELECT c.jid, c.name, c.last_message_time, m.content as last_message, m.sender as last_sender, m.is_from_me as last_is_from_me
 		FROM chats c
 		LEFT JOIN messages m ON c.jid = m.chat_jid AND c.last_message_time = m.timestamp
-		WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
-		LIMIT 1`, "%"+phone+"%")
+		LEFT JOIN chat_twins ON chat_twins.jid = c.jid
+		WHERE (c.jid LIKE ? OR chat_twins.twin LIKE ?) AND c.jid NOT LIKE '%@g.us'
+		ORDER BY c.last_message_time DESC
+		LIMIT 1`, "%"+phone+"%", "%"+phone+"%")
 	if err != nil {
 		return nil, err
 	}
@@ -574,13 +595,14 @@ func (store *MessageStore) SearchContacts(query string) ([]ContactJSON, error) {
 
 // GetContactChats mirrors whatsapp.py's get_contact_chats query exactly.
 func (store *MessageStore) GetContactChats(jid string, limit, page int) ([]ChatJSON, error) {
+	id, twin := store.bothIDs(jid)
 	rows, err := store.db.Query(`
 		SELECT DISTINCT c.jid, c.name, c.last_message_time, m.content as last_message, m.sender as last_sender, m.is_from_me as last_is_from_me
 		FROM chats c
 		JOIN messages m ON c.jid = m.chat_jid
-		WHERE m.sender = ? OR c.jid = ?
+		WHERE m.sender IN (?, ?) OR c.jid IN (?, ?)
 		ORDER BY c.last_message_time DESC
-		LIMIT ? OFFSET ?`, jid, jid, limit, page*limit)
+		LIMIT ? OFFSET ?`, id, twin, id, twin, limit, page*limit)
 	if err != nil {
 		return nil, err
 	}
@@ -663,7 +685,7 @@ type ListMessagesParams struct {
 func (store *MessageStore) ListMessages(p ListMessagesParams) ([]MessageJSON, error) {
 	sb := strings.Builder{}
 	sb.WriteString(`SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type FROM messages JOIN chats ON messages.chat_jid = chats.jid`)
-	var clauses []string
+	clauses := []string{hideTwinCopy}
 	var params []interface{}
 	if p.After != "" {
 		clauses = append(clauses, "messages.timestamp > ?")
@@ -674,20 +696,20 @@ func (store *MessageStore) ListMessages(p ListMessagesParams) ([]MessageJSON, er
 		params = append(params, p.Before)
 	}
 	if p.SenderPhoneNumber != "" {
-		clauses = append(clauses, "messages.sender = ?")
-		params = append(params, p.SenderPhoneNumber)
+		clauses = append(clauses, "messages.sender IN (?, ?)")
+		user, twin := store.bothUsers(p.SenderPhoneNumber)
+		params = append(params, user, twin)
 	}
 	if p.ChatJID != "" {
-		clauses = append(clauses, "messages.chat_jid = ?")
-		params = append(params, p.ChatJID)
+		clauses = append(clauses, "messages.chat_jid IN (?, ?)")
+		id, twin := store.bothIDs(p.ChatJID)
+		params = append(params, id, twin)
 	}
 	if p.Query != "" {
 		clauses = append(clauses, "LOWER(messages.content) LIKE LOWER(?)")
 		params = append(params, "%"+p.Query+"%")
 	}
-	if len(clauses) > 0 {
-		sb.WriteString(" WHERE " + strings.Join(clauses, " AND "))
-	}
+	sb.WriteString(" WHERE " + strings.Join(clauses, " AND "))
 	sb.WriteString(" ORDER BY messages.timestamp DESC LIMIT ? OFFSET ?")
 	offset := p.Page * p.Limit
 	params = append(params, p.Limit, offset)
@@ -742,11 +764,12 @@ func (store *MessageStore) GetMessageContext(messageID string, before, after int
 		target.MediaType = &mt
 	}
 
+	chatID, twinID := store.bothIDs(chatJID)
 	beforeRows, err := store.db.Query(`
 		SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
 		FROM messages JOIN chats ON messages.chat_jid = chats.jid
-		WHERE messages.chat_jid = ? AND messages.timestamp < ?
-		ORDER BY messages.timestamp DESC LIMIT ?`, chatJID, timestamp, before)
+		WHERE messages.chat_jid IN (?, ?) AND messages.timestamp < ? AND `+hideTwinCopy+`
+		ORDER BY messages.timestamp DESC LIMIT ?`, chatID, twinID, timestamp, before)
 	if err != nil {
 		return nil, err
 	}
@@ -759,8 +782,8 @@ func (store *MessageStore) GetMessageContext(messageID string, before, after int
 	afterRows, err := store.db.Query(`
 		SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type
 		FROM messages JOIN chats ON messages.chat_jid = chats.jid
-		WHERE messages.chat_jid = ? AND messages.timestamp > ?
-		ORDER BY messages.timestamp ASC LIMIT ?`, chatJID, timestamp, after)
+		WHERE messages.chat_jid IN (?, ?) AND messages.timestamp > ? AND `+hideTwinCopy+`
+		ORDER BY messages.timestamp ASC LIMIT ?`, chatID, twinID, timestamp, after)
 	if err != nil {
 		return nil, err
 	}
@@ -788,11 +811,12 @@ func (store *MessageStore) GetMessageContext(messageID string, before, after int
 
 // GetLastInteraction mirrors whatsapp.py's get_last_interaction query exactly.
 func (store *MessageStore) GetLastInteraction(jid string) (*MessageJSON, error) {
+	id, twin := store.bothIDs(jid)
 	rows, err := store.db.Query(`
 		SELECT m.timestamp, m.sender, c.name, m.content, m.is_from_me, c.jid, m.id, m.media_type
 		FROM messages m JOIN chats c ON m.chat_jid = c.jid
-		WHERE m.sender = ? OR c.jid = ?
-		ORDER BY m.timestamp DESC LIMIT 1`, jid, jid)
+		WHERE m.sender IN (?, ?) OR c.jid IN (?, ?)
+		ORDER BY m.timestamp DESC LIMIT 1`, id, twin, id, twin)
 	if err != nil {
 		return nil, err
 	}
@@ -815,8 +839,9 @@ func (store *MessageStore) ListCallsFiltered(chatJID, after, before string, limi
 	var clauses []string
 	var params []interface{}
 	if chatJID != "" {
-		clauses = append(clauses, "chat_jid = ?")
-		params = append(params, chatJID)
+		clauses = append(clauses, "chat_jid IN (?, ?)")
+		id, twin := store.bothIDs(chatJID)
+		params = append(params, id, twin)
 	}
 	if after != "" {
 		clauses = append(clauses, "start_time >= ?")
@@ -1266,6 +1291,10 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 	err := messageStore.StoreChat(chatJID, name, msg.Info.Timestamp)
 	if err != nil {
 		logger.Warnf("Failed to store chat: %v", err)
+	}
+
+	if err := linkChat(context.Background(), client, messageStore, msg.Info.Chat); err != nil {
+		logger.Warnf("Failed to pair the two ids of %s: %v", chatJID, err)
 	}
 
 	// Extract text content
@@ -2065,6 +2094,7 @@ func main() {
 	pictureTmp = "store" // the service may not write anywhere else
 	registerMediaRoutes(archiver)
 	go archiver.run(context.Background())
+	go keepChatsLinked(context.Background(), client, messageStore, 5*time.Minute, logger)
 	go archiver.runSweeps(context.Background(), 45*time.Second, 30*time.Minute)
 
 	startRESTServer(client, messageStore, 8080, nil)
@@ -2092,6 +2122,7 @@ func runNamedAccount(cfg accountConfig, client *whatsmeow.Client, messageStore *
 	archiver = newMediaArchiver(client, messageStore, "store")
 	registerMediaRoutes(archiver)
 	go archiver.run(context.Background())
+	go keepChatsLinked(context.Background(), client, messageStore, 5*time.Minute, logger)
 	go archiver.runSweeps(context.Background(), 45*time.Second, 30*time.Minute)
 
 	startRESTServer(client, messageStore, 8080, acc.handler(http.DefaultServeMux))

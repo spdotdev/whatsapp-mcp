@@ -55,9 +55,10 @@ func (store *MessageStore) StoreReaction(messageID, chatJID, sender, emoji strin
 
 // GetReactions returns the reactions on one message, oldest first.
 func (store *MessageStore) GetReactions(messageID, chatJID string) ([]ReactionJSON, error) {
+	id, twin := store.bothIDs(chatJID)
 	rows, err := store.db.Query(
-		"SELECT sender, emoji, timestamp, is_from_me FROM reactions WHERE message_id = ? AND chat_jid = ? ORDER BY timestamp ASC",
-		messageID, chatJID,
+		"SELECT sender, emoji, timestamp, is_from_me FROM reactions WHERE message_id = ? AND chat_jid IN (?, ?) ORDER BY timestamp ASC",
+		messageID, id, twin,
 	)
 	if err != nil {
 		return nil, err
